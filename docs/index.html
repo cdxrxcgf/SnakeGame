@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Snake Game</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body {
+    background:#1a1a2e;
+    display:flex; flex-direction:column; align-items:center;
+    min-height:100vh; touch-action:none; user-select:none;
+    -webkit-user-select:none;
+}
+canvas { display:block; margin:0 auto; }
+#ui-hint { color:#8899aa; font-size:12px; margin:6px 0; text-align:center; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui-hint">WASD / 方向键 / 触屏滑动</div>
+<script>
+// ==================== 常量 ====================
+const MAP_W = 40, MAP_H = 40, CELL = 20;
+const PANEL_H = 60;
+const CANVAS_W = MAP_W * CELL;
+const CANVAS_H = MAP_H * CELL + PANEL_H;
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+canvas.width = CANVAS_W;
+canvas.height = CANVAS_H;
+
+// 响应式缩放
+function resize() {
+    const maxW = Math.min(window.innerWidth - 8, 800);
+    const scale = maxW / CANVAS_W;
+    canvas.style.width = maxW + 'px';
+    canvas.style.height = (CANVAS_H * scale) + 'px';
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ==================== 音频（Web Audio API 合成） ====================
+let audioCtx = null;
+function ensureAudio() {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+}
+function playSynth(freqStart, freqEnd, dur, vol) {
+    ensureAudio();
+    const t = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freqStart, t);
+    osc.frequency.linearRampToValueAtTime(freqEnd, t + dur);
+    gain.gain.setValueAtTime(vol * 0.3, t);
+    gain.gain.linearRampToValueAtTime(0.001, t + dur);
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.start(t); osc.stop(t + dur);
+}
+function sndEat() { playSynth(600, 1400, 0.10, 0.7); }
+function sndDie() { playSynth(350, 60, 0.45, 0.8); }
+
+// ==================== 游戏状态 ====================
+const UP = 0, DOWN = 1, LEFT = 2, RIGHT = 3;
+
+let snake, food, particles, dir, isAlive, score, highScore, brokeRecord;
+let frameAccum = 0;
+const TICK = 100; // ms per tick (10 FPS)
+
+// 加载最高分
+highScore = parseInt(localStorage.getItem('snakeHighScore') || '0') || 0;
+
+// ==================== 函数 ====================
+function init() {
+    let body = [];
+    for (let i = 0; i < 3; i++) {
+        body.push({ x: 20 - i, y: 20 });
+    }
+    snake = { body, dir: RIGHT, isAlive: true };
+    dir = RIGHT; isAlive = true;
+    score = 0;
+    particles = [];
+    brokeRecord = false;
+    spawnFood();
+}
+
+function spawnFood() {
+    do {
+        var ok = true;
+        food = {
+            x: Math.floor(Math.random() * (MAP_W - 2)) + 1,
+            y: Math.floor(Math.random() * (MAP_H - 2)) + 1
+        };
+        for (let p of snake.body) {
+            if (p.x === food.x && p.y === food.y) { ok = false; break; }
+        }
+    } while (!ok);
+}
+
+function move(eat) {
+    let head = snake.body[0];
+    let nh = { x: head.x, y: head.y };
+    switch (dir) {
+        case UP:    nh.y--; break;
+        case DOWN:  nh.y++; break;
+        case LEFT:  nh.x--; break;
+        case RIGHT: nh.x++; break;
+    }
+    snake.body.unshift(nh);
+    if (!eat) snake.body.pop();
+}
+
+function checkCollision() {
+    let h = snake.body[0];
+    if (h.x <= 0 || h.x >= MAP_W - 1 || h.y <= 0 || h.y >= MAP_H - 1) return true;
+    for (let i = 1; i < snake.body.length; i++) {
+        if (h.x === snake.body[i].x && h.y === snake.body[i].y) return true;
+    }
+    return false;
+}
+
+function spawnParticles(hx, hy) {
+    for (let i = 0; i < 5; i++) {
+        let a = Math.random() * Math.PI * 2;
+        let s = 20 + Math.random() * 40;
+        particles.push({
+            x: hx + CELL/2, y: hy + CELL/2,
+            vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+            life: 0.5, maxLife: 0.5,
+            color: `rgb(${180+Math.floor(Math.random()*76)},${200+Math.floor(Math.random()*56)},${40+Math.floor(Math.random()*40)})`
+        });
+    }
+}
+
+// ==================== 渲染 ====================
+function drawRoundedRect(x, y, w, h, r, color) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.fill();
+}
+
+function drawEyes(hx, hy, d) {
+    let e1x, e1y, e2x, e2y, pox = 0, poy = 0;
+    switch (d) {
+        case RIGHT: e1x = hx+14; e1y = hy+5;  e2x = hx+14; e2y = hy+14; pox=1;  poy=0;  break;
+        case LEFT:  e1x = hx+6;  e1y = hy+5;  e2x = hx+6;  e2y = hy+14; pox=-1; poy=0;  break;
+        case UP:    e1x = hx+5;  e1y = hy+6;  e2x = hx+14; e2y = hy+6;  pox=0;  poy=-1; break;
+        case DOWN:  e1x = hx+5;  e1y = hy+14; e2x = hx+14; e2y = hy+14; pox=0;  poy=1;  break;
+    }
+    for (let [ex, ey] of [[e1x,e1y],[e2x,e2y]]) {
+        ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(ex, ey, 3.5, 0, Math.PI*2); ctx.fill();
+        ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(ex+pox, ey+poy, 2, 0, Math.PI*2); ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(ex+pox+1, ey+poy-1, 0.8, 0, Math.PI*2); ctx.fill();
+    }
+}
+
+function drawTongue(hx, hy, d) {
+    let t = performance.now() / 1000;
+    let ext = (Math.sin(t * 8) + 1) / 2;
+    let len = Math.floor(ext * 7) + 2;
+    let bx, by, dx = 0, dy = 0;
+    switch (d) {
+        case RIGHT: bx = hx+19; by = hy+10; dx =  1; dy =  0; break;
+        case LEFT:  bx = hx+ 1; by = hy+10; dx = -1; dy =  0; break;
+        case UP:    bx = hx+10; by = hy+ 1; dx =  0; dy = -1; break;
+        case DOWN:  bx = hx+10; by = hy+19; dx =  0; dy =  1; break;
+    }
+    let tx = bx + dx * len, ty = by + dy * len;
+    let fl = 3;
+    ctx.strokeStyle = '#e03030'; ctx.lineWidth = 1.5; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(tx, ty); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(tx+dx*fl-dy*fl, ty+dy*fl-dx*fl); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(tx+dx*fl+dy*fl, ty+dy*fl+dx*fl); ctx.stroke();
+}
+
+function draw() {
+    ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
+
+    // 背景渐变
+    let grad = ctx.createRadialGradient(CANVAS_W/2, PANEL_H + (CANVAS_H-PANEL_H)/2, 0,
+                                         CANVAS_W/2, PANEL_H + (CANVAS_H-PANEL_H)/2, 520);
+    grad.addColorStop(0, 'rgba(245,248,255,0.15)');
+    grad.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, PANEL_H, CANVAS_W, CANVAS_H - PANEL_H);
+
+    // 分数面板
+    let scoreVal = snake.body.length - 3;
+    score = scoreVal;
+    let scoreTxt = 'SCORE: ' + scoreVal;
+    let bestTxt = 'BEST: ' + highScore;
+    ctx.font = 'bold 26px "Segoe UI",Arial,sans-serif';
+    let sw = ctx.measureText(scoreTxt).width;
+    ctx.font = '20px "Segoe UI",Arial,sans-serif';
+    let bw = ctx.measureText(bestTxt).width;
+    let pw = Math.max(sw, bw) + 60;
+    let ph = 64;
+    let px = (CANVAS_W - pw) / 2, py = 8;
+
+    drawRoundedRect(px, py, pw, ph, 14, '#f0f6ff');
+    ctx.strokeStyle = '#64a0dc';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    // simple rounded stroke
+    let r = 14;
+    ctx.moveTo(px+r, py); ctx.lineTo(px+pw-r, py);
+    ctx.quadraticCurveTo(px+pw, py, px+pw, py+r);
+    ctx.lineTo(px+pw, py+ph-r);
+    ctx.quadraticCurveTo(px+pw, py+ph, px+pw-r, py+ph);
+    ctx.lineTo(px+r, py+ph);
+    ctx.quadraticCurveTo(px, py+ph, px, py+r);
+    ctx.lineTo(px, py+r);
+    ctx.quadraticCurveTo(px, py, px+r, py);
+    ctx.stroke();
+
+    ctx.fillStyle = '#28508c';
+    ctx.font = 'bold 26px "Segoe UI",Arial,sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(scoreTxt, CANVAS_W/2, py + 24);
+    ctx.fillStyle = '#648cb4';
+    ctx.font = '20px "Segoe UI",Arial,sans-serif';
+    ctx.fillText(bestTxt, CANVAS_W/2, py + 26 + 22);
+
+    // 分隔线
+    ctx.strokeStyle = '#c8d7e6'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(0, PANEL_H); ctx.lineTo(CANVAS_W, PANEL_H); ctx.stroke();
+
+    // 网格
+    let now = performance.now() / 1000;
+    for (let y = 0; y < MAP_H; y++) {
+        for (let x = 0; x < MAP_W; x++) {
+            let sx = x * CELL, sy = PANEL_H + y * CELL;
+
+            // 墙
+            if (y === 0 || y === MAP_H - 1 || x === 0 || x === MAP_W - 1) {
+                drawRoundedRect(sx, sy, CELL, CELL, 6, '#555555');
+                ctx.strokeStyle = '#6e6e78';
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                if (y === 0) {
+                    ctx.moveTo(sx+2, sy+CELL-3); ctx.lineTo(sx+CELL-3, sy+CELL-3);
+                } else if (y === MAP_H - 1) {
+                    ctx.moveTo(sx+2, sy+2); ctx.lineTo(sx+CELL-3, sy+2);
+                } else if (x === 0) {
+                    ctx.moveTo(sx+CELL-3, sy+2); ctx.lineTo(sx+CELL-3, sy+CELL-3);
+                } else {
+                    ctx.moveTo(sx+2, sy+2); ctx.lineTo(sx+2, sy+CELL-3);
+                }
+                ctx.stroke();
+                continue;
+            }
+
+            // 食物
+            if (x === food.x && y === food.y) {
+                let cx = sx + CELL/2, cy = sy + CELL/2;
+                let fgrad = ctx.createRadialGradient(cx-1, cy-1, 1, cx, cy, CELL/2-1);
+                fgrad.addColorStop(0, '#fff064');
+                fgrad.addColorStop(1, '#c8321e');
+                ctx.fillStyle = fgrad;
+                ctx.beginPath();
+                ctx.arc(cx, cy, CELL/2-2, 0, Math.PI*2);
+                ctx.fill();
+                continue;
+            }
+
+            // 蛇
+            for (let i = 0; i < snake.body.length; i++) {
+                if (snake.body[i].x === x && snake.body[i].y === y) {
+                    drawRoundedRect(sx+1, sy+1, CELL-2, CELL-2, 8, i === 0 ? '#1a6b1a' : '#2ecc2e');
+                    if (i === 0) {
+                        drawTongue(sx, sy, dir);
+                        drawEyes(sx, sy, dir);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // 粒子
+    for (let p of particles) {
+        let alpha = p.life / p.maxLife;
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, alpha * 3, 0, Math.PI*2);
+        ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // Game Over 面板
+    if (!isAlive) {
+        ctx.fillStyle = 'rgba(0,0,0,0.55)';
+        ctx.fillRect(0, PANEL_H, CANVAS_W, CANVAS_H - PANEL_H);
+
+        let popW = 380, popH = brokeRecord ? 320 : 280;
+        let popX = (CANVAS_W - popW) / 2;
+        let popY = PANEL_H + (CANVAS_H - PANEL_H - popH) / 2;
+
+        drawRoundedRect(popX, popY, popW, popH, 16, 'rgba(25,30,50,0.94)');
+        let r2 = 16;
+        ctx.strokeStyle = 'rgba(80,140,220,0.8)'; ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(popX+r2,popY); ctx.lineTo(popX+popW-r2,popY);
+        ctx.quadraticCurveTo(popX+popW,popY, popX+popW,popY+r2);
+        ctx.lineTo(popX+popW,popY+popH-r2);
+        ctx.quadraticCurveTo(popX+popW,popY+popH, popX+popW-r2,popY+popH);
+        ctx.lineTo(popX+r2,popY+popH);
+        ctx.quadraticCurveTo(popX,popY+popH, popX,popY+popH-r2);
+        ctx.lineTo(popX,popY+r2);
+        ctx.quadraticCurveTo(popX,popY, popX+r2,popY);
+        ctx.stroke();
+
+        let tY = popY + 40;
+        ctx.fillStyle = 'rgba(0,0,0,0.4)';
+        ctx.font = 'bold 56px "Segoe UI",Arial,sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('GAME OVER', CANVAS_W/2 + 2, tY + 2);
+        ctx.fillStyle = '#ff503c';
+        ctx.fillText('GAME OVER', CANVAS_W/2, tY);
+
+        tY += 70;
+        ctx.strokeStyle = 'rgba(255,255,255,0.25)'; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(popX+40, tY); ctx.lineTo(popX+popW-40, tY); ctx.stroke();
+
+        ctx.fillStyle = '#ffdc64';
+        ctx.font = 'bold 34px "Segoe UI",Arial,sans-serif';
+        ctx.fillText('SCORE: ' + scoreVal, CANVAS_W/2, tY + 36);
+
+        tY += 60;
+        if (brokeRecord) {
+            let flicker = (Math.sin(now * 4) + 1) / 2;
+            ctx.fillStyle = `rgba(255,200,40,${0.7 + 0.3 * flicker})`;
+            ctx.font = 'bold 28px "Segoe UI",Arial,sans-serif';
+            ctx.fillText('NEW RECORD!', CANVAS_W/2, tY);
+            tY += 46;
+        }
+
+        ctx.fillStyle = '#c8d2e6';
+        ctx.font = '20px "Segoe UI",Arial,sans-serif';
+        ctx.fillText('Press SPACE / Tap to Restart', CANVAS_W/2, tY + 8);
+        ctx.font = '18px "Segoe UI",Arial,sans-serif';
+        ctx.fillText('Press ESC to Exit', CANVAS_W/2, tY + 34);
+        ctx.textAlign = 'start';
+    }
+
+    ctx.textAlign = 'start';
+}
+
+// ==================== 游戏循环 ====================
+let lastTime = 0;
+function loop(ts) {
+    let dt = ts - lastTime;
+    lastTime = ts;
+    if (dt > 200) dt = 200; // 防止切后台后大跳帧
+
+    if (isAlive) {
+        frameAccum += dt;
+        while (frameAccum >= TICK) {
+            frameAccum -= TICK;
+            let h = snake.body[0];
+            let eat = (h.x === food.x && h.y === food.y);
+            move(eat);
+            if (eat) {
+                sndEat();
+                let hx = snake.body[0].x * CELL;
+                let hy = PANEL_H + snake.body[0].y * CELL;
+                spawnParticles(hx, hy);
+                spawnFood();
+            }
+            if (checkCollision()) {
+                isAlive = false;
+                sndDie();
+                score = snake.body.length - 3;
+                if (score > highScore) {
+                    highScore = score;
+                    brokeRecord = true;
+                    localStorage.setItem('snakeHighScore', highScore);
+                }
+            }
+        }
+    }
+
+    // 更新粒子
+    let dtSec = dt / 1000;
+    for (let p of particles) {
+        p.x += p.vx * dtSec;
+        p.y += p.vy * dtSec;
+        p.life -= dtSec;
+    }
+    particles = particles.filter(p => p.life > 0);
+
+    draw();
+    requestAnimationFrame(loop);
+}
+
+// ==================== 输入 ====================
+function setDir(d) {
+    if (!isAlive) return;
+    if (d === UP    && dir !== DOWN)  { dir = UP;    return; }
+    if (d === DOWN  && dir !== UP)    { dir = DOWN;  return; }
+    if (d === LEFT  && dir !== RIGHT) { dir = LEFT;  return; }
+    if (d === RIGHT && dir !== LEFT)  { dir = RIGHT; return; }
+}
+document.addEventListener('keydown', e => {
+    if (!isAlive) {
+        if (e.code === 'Space') { e.preventDefault(); init(); return; }
+        if (e.code === 'Escape') { return; }
+    }
+    switch (e.code) {
+        case 'KeyW': case 'ArrowUp':    e.preventDefault(); setDir(UP);    break;
+        case 'KeyS': case 'ArrowDown':  e.preventDefault(); setDir(DOWN);  break;
+        case 'KeyA': case 'ArrowLeft':  e.preventDefault(); setDir(LEFT);  break;
+        case 'KeyD': case 'ArrowRight': e.preventDefault(); setDir(RIGHT); break;
+    }
+});
+
+// 触屏滑动
+let touchStartX = 0, touchStartY = 0;
+canvas.addEventListener('touchstart', e => {
+    e.preventDefault();
+    if (!isAlive) { init(); return; }
+    let t = e.touches[0];
+    touchStartX = t.clientX; touchStartY = t.clientY;
+});
+canvas.addEventListener('touchmove', e => { e.preventDefault(); });
+canvas.addEventListener('touchend', e => {
+    if (!isAlive) { init(); return; }
+    let t = e.changedTouches[0];
+    let dx = t.clientX - touchStartX;
+    let dy = t.clientY - touchStartY;
+    if (Math.abs(dx) < 20 && Math.abs(dy) < 20) {
+        // tap -> restart if dead
+        if (!isAlive) init();
+        return;
+    }
+    if (Math.abs(dx) > Math.abs(dy)) {
+        setDir(dx > 0 ? RIGHT : LEFT);
+    } else {
+        setDir(dy > 0 ? DOWN : UP);
+    }
+});
+
+// ==================== 启动 ====================
+init();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
